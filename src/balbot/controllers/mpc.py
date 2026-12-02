@@ -54,7 +54,8 @@ class MPCController:
         k_emf: float | None = None,
         wheel_radius: float = 0.05,
         theta_max: float | None = None,
-        slack_weight: tuple[float, float] = (2e3, 2e4),
+        slack_weight: tuple[float, float] = (2e2, 2e3),
+        max_iter: int = 500,
     ) -> None:
         self.dt = lm.dt
         self.N = horizon
@@ -69,7 +70,10 @@ class MPCController:
         self.slack_weight = slack_weight
         self.c_w = np.array([0.0, 0.0, 1.0 / wheel_radius, -1.0])  # wheel speed rel. chassis
         self.solve_times: list[float] = []
+        self.iters: list[int] = []  # OSQP ADMM iterations per solve (load-independent cost)
         self.n_fail = 0
+        self.n_maxiter = 0
+        self.max_iter = max_iter
         if backend == "osqp":
             self._setup_condensed()
         else:
@@ -125,11 +129,13 @@ class MPCController:
             l=lo,
             u=hi,
             verbose=False,
-            eps_abs=1e-5,
-            eps_rel=1e-5,
+            eps_abs=1e-4,
+            eps_rel=1e-4,
             polish=False,
             warm_starting=True,
-            max_iter=10000,
+            # hard iteration cap = bounded worst-case latency; the (slightly
+            # sub-optimal) ADMM iterate is still used when the cap is hit
+            max_iter=self.max_iter,
         )
         self._u_prev = np.zeros(N)
 
@@ -157,7 +163,13 @@ class MPCController:
         self._solver.warm_start(x=np.r_[self._u_prev[1:], self._u_prev[-1], np.zeros(self._nz - self.N)])
         res = self._solver.solve(raise_error=False)
         u = None if res.x is None else res.x[: self.N]
-        if res.info.status_val not in (1, 2) or u is None or not np.all(np.isfinite(u)):
+        self.iters.append(int(res.info.iter))
+        status = str(res.info.status).lower()
+        if "max" in status and "iter" in status:
+            self.n_maxiter += 1
+        elif "infeasible" in status or "non_cvx" in status or "nonconvex" in status:
+            u = None
+        if u is None or not np.all(np.isfinite(u)):
             self.n_fail += 1
             # infeasible/failed: fall back to clipped first move of last plan
             return float(np.clip(self._u_prev[1], -self.tau_max, self.tau_max))
@@ -206,7 +218,9 @@ class MPCController:
     def reset(self) -> None:
         """Forget warm starts and timing statistics."""
         self.solve_times = []
+        self.iters = []
         self.n_fail = 0
+        self.n_maxiter = 0
         if self.backend == "osqp":
             self._u_prev = np.zeros(self.N)
 

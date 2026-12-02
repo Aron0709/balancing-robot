@@ -222,7 +222,7 @@ def exp_noise(scales: tuple[float, ...] = (0.0, 1.0, 2.0, 4.0), seeds: int = 3) 
 
 # --------------------------------------------------------------------------- 6
 def exp_robustness(
-    masses: tuple[float, ...] = (0.0, 0.25, 0.5, 1.0, 1.5),
+    masses: tuple[float, ...] = (0.0, 0.25, 0.5, 1.0, 2.0),
     offsets: tuple[float, ...] = (-0.03, -0.015, 0.0, 0.015, 0.03),
 ) -> dict[str, Any]:
     """Max recoverable push with an un-modelled payload / COM offset (nominal gains)."""
@@ -232,7 +232,7 @@ def exp_robustness(
         for i, mp in enumerate(masses):
             for j, dx in enumerate(offsets):
                 sc = SceneOptions(payload_mass=mp, com_offset_x=dx)
-                grid[i, j] = max_impulse(c, scene=sc, iters=6)
+                grid[i, j] = max_impulse(c, scene=sc, hi=4.0, iters=6)
         out[c] = grid.tolist()
     return out
 
@@ -248,14 +248,22 @@ def exp_mpc_timing() -> dict[str, Any]:
         ("cvxpy_box+voltage", {"backend": "cvxpy"}),
     ]
     for label, kw in cases:
-        r = Simulator(_controller("MPC", **kw)).run(10.0, v_ref=velocity_profile)
+        ctrl = _controller("MPC", **kw)
+        r = Simulator(ctrl).run(10.0, v_ref=velocity_profile, pushes=[Push(7.5, 0.8)])
         st = np.array(r.solve_times) * 1e3
         out[label] = {
             "n": len(st),
             "median_ms": float(np.median(st)),
             "p95_ms": float(np.percentile(st, 95)),
+            "p99_ms": float(np.percentile(st, 99)),
             "max_ms": float(np.max(st)),
         }
+        iters = getattr(ctrl, "iters", [])
+        if iters:
+            out[label]["median_iters"] = float(np.median(iters))
+            out[label]["p95_iters"] = float(np.percentile(iters, 95))
+            out[label]["max_iters"] = int(np.max(iters))
+            out[label]["hit_iter_cap"] = int(getattr(ctrl, "n_maxiter", 0))
     # LQR reference
     ctrl = _controller("LQR")
     s = np.zeros(4)
@@ -377,9 +385,21 @@ def make_plots(res: dict[str, Any], vel_runs: dict[str, SimResult], media: Path)
     axs[0].set_ylabel("un-modelled payload [kg]")
     assert im is not None
     fig.colorbar(im, ax=axs, label="max push [N s]", shrink=0.9)
-    fig.suptitle("Robustness: max recoverable push with model errors (gains for nominal robot)", x=0.02, ha="left")
+    fig.suptitle(
+        "Robustness: max recoverable push with un-modelled payload / COM shift (nominal gains)",
+        x=0.02,
+        y=1.04,
+        ha="left",
+    )
     fig.savefig(media / "robustness.png", dpi=130, bbox_inches="tight")
     plt.close(fig)
+
+
+def replot(out_dir: Path = Path("results"), media: Path = Path("media")) -> None:
+    """Regenerate figures from saved metrics (re-simulates only the cheap velocity runs)."""
+    res = json.loads((out_dir / "metrics.json").read_text())
+    _, vel_runs = exp_velocity()
+    make_plots(res, vel_runs, media)
 
 
 def run_all(
