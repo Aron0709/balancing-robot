@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "balbot"
+version = "0.1.0"
+description = "Two-wheeled self-balancing robot in MuJoCo: hand-derived dynamics, PID vs LQR vs constrained MPC, IMU fusion."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Aron0709" }]
+dependencies = [
+  "mujoco>=3.1",
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "osqp>=1.0",
+  "cvxpy>=1.4",
+  "matplotlib>=3.8",
+  "imageio>=2.31",
+  "pillow>=10",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "mypy>=1.8", "ruff>=0.4"]
+
+[project.scripts]
+balbot = "balbot.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "NPY"]
+ignore = ["E741"]  # `l` is the standard symbol for pendulum length
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+check_untyped_defs = true
