@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 import mujoco
 import numpy as np
 
-from balbot.controllers import Controller, LQRController, MPCController, PIDController, Reference
+from balbot.controllers import AdaptiveLQR, Controller, LQRController, MPCController, PIDController, Reference
 from balbot.dynamics import LinearModel, linear_model
 from balbot.model import RobotParams, SceneOptions, load_model, params_from_model
 from balbot.sensors import EstimatorKind, IMUNoise, RawMeasurement, SensorModel, StateEstimator
@@ -105,8 +105,13 @@ class Simulator:
         seed: int = 0,
         initial_pitch: float = 0.0,
         accel_gate: float | None = 0.5,
+        imu_lpf: bool = False,
     ) -> None:
         self.scene = scene or SceneOptions()
+        # average the accelerometer over the physics sub-steps (an IMU's anti-aliasing DLPF).
+        # Off by default so the original evaluation is reproduced bit-for-bit.
+        self.imu_lpf = imu_lpf
+        self._acc_sum = np.zeros(3)
         self.model = load_model(self.scene)
         self.data = mujoco.MjData(self.model)
         self.ctrl = controller
@@ -122,6 +127,26 @@ class Simulator:
         self.k_emf = -float(self.model.actuator_biasprm[0, 2])
         names = ("gyro", "accel", "enc_l", "enc_r", "encvel_l", "encvel_r")
         self._sid = {n: int(self.model.sensor(n).adr[0]) for n in names}
+        a = np.deg2rad(self.scene.slope_deg)
+        self.slope_t = np.array([np.cos(a), 0.0, np.sin(a)])  # uphill unit tangent
+        self.slope_n = np.array([-np.sin(a), 0.0, np.cos(a)])
+        self.wheel_geoms = (self.model.geom("wheel_l").id, self.model.geom("wheel_r").id)
+        self.wheel_bodies = (self.model.body("wheel_l").id, self.model.body("wheel_r").id)
+        self.deadzone = self.scene.motor_deadzone
+
+    def _update_friction_map(self) -> None:
+        """Apply the spatial friction map to each wheel (wheel geoms have contact priority)."""
+        if not self.scene.ice_patches:
+            return
+        for g, b in zip(self.wheel_geoms, self.wheel_bodies, strict=True):
+            s = float(self.data.xpos[b] @ self.slope_t)
+            self.model.geom_friction[g, 0] = self.scene.friction_at(s)
+
+    def plant_duty(self, duty: np.ndarray) -> np.ndarray:
+        """H-bridge + motor static friction deadzone: |duty| below the threshold produces nothing."""
+        if self.deadzone <= 0:
+            return duty
+        return np.sign(duty) * np.maximum(np.abs(duty) - self.deadzone, 0.0)
 
     def reset(self) -> None:
         """Reset plant, controller and estimator."""
@@ -130,28 +155,34 @@ class Simulator:
         # tilt about the axle: rotate chassis by initial pitch about y
         th = self.initial_pitch
         d.qpos[3:7] = [np.cos(th / 2), 0.0, np.sin(th / 2), 0.0]
-        d.qpos[2] = self.r - 1e-4
+        d.qpos[0:3] = (self.r - 1e-4) * self.slope_n
+        self._update_friction_map()
         mujoco.mj_forward(m, d)
         self.ctrl.reset()
         self.estimator.reset(th)
 
     def _ideal_measurement(self) -> RawMeasurement:
         sd, s = self.data.sensordata, self._sid
+        accel = sd[s["accel"] : s["accel"] + 3].copy()
+        if self.imu_lpf and self.data.time > 0:
+            accel = self._acc_sum / self.n_sub
         return RawMeasurement(
             gyro=sd[s["gyro"] : s["gyro"] + 3].copy(),
-            accel=sd[s["accel"] : s["accel"] + 3].copy(),
+            accel=accel,
             wheel_angle=np.array([sd[s["enc_l"]], sd[s["enc_r"]]]),
             wheel_rate=np.array([sd[s["encvel_l"]], sd[s["encvel_r"]]]),
         )
 
     def true_state(self) -> np.ndarray:
-        """Ground-truth planar state (x measured along the world x axis)."""
+        """Ground-truth planar state; x and x_dot are measured along the slope (= world x on flat floor)."""
         d = self.data
         th = true_pitch(d, self.body)
         yaw = true_yaw(d, self.body)
-        v = d.qvel[0] * np.cos(yaw) + d.qvel[1] * np.sin(yaw)
+        v_h = d.qvel[0] * np.cos(yaw) + d.qvel[1] * np.sin(yaw)
+        v = v_h * self.slope_t[0] + d.qvel[2] * self.slope_t[2]
+        x = d.qpos[0] * self.slope_t[0] + d.qpos[2] * self.slope_t[2]
         # free-joint angular velocity is expressed in the body frame
-        return np.array([d.qpos[0], th, v, d.qvel[4]])
+        return np.array([x, th, v, d.qvel[4]])
 
     def run(
         self,
@@ -177,13 +208,19 @@ class Simulator:
             meas = self.sensors.corrupt(self._ideal_measurement())
             st = self.true_state()
             est = self.estimator.estimate(meas, st[1], st[3])
+            adaptive = self.ctrl if isinstance(self.ctrl, AdaptiveLQR) else None
+            if adaptive is not None:
+                est = adaptive.observe(meas, est)
             x_ref += vr * self.dt
             tau = self.ctrl(est, Reference(x=x_ref, v=vr))
             dtau = YAW_KP * (yr - float(meas.gyro[2]))
             tau_wheel = np.array([tau / 2 - dtau / 2, tau / 2 + dtau / 2])  # left, right
             # motor driver: back-EMF compensation (feed-forward on encoder speed),
             # then the voltage (duty-cycle) limit of the H-bridge
-            d.ctrl[:] = np.clip((tau_wheel + self.k_emf * meas.wheel_rate) / self.tau_stall, -1.0, 1.0)
+            duty = (tau_wheel + self.k_emf * meas.wheel_rate) / self.tau_stall
+            if adaptive is not None:
+                duty = adaptive.compensate_duty(duty, tau_wheel, meas.wheel_rate, self.tau_stall)
+            d.ctrl[:] = self.plant_duty(np.clip(duty, -1.0, 1.0))
             log_t.append(t)
             log_s.append(st)
             log_e.append(est)
@@ -191,6 +228,8 @@ class Simulator:
             log_vr.append(vr)
             log_xr.append(x_ref)
             log_yaw.append(true_yaw(d, self.body))
+            self._acc_sum[:] = 0.0
+            ia = self._sid["accel"]
             for i in range(self.n_sub):
                 ts = t + i * m.opt.timestep
                 d.xfrc_applied[self.body, :] = 0.0
@@ -200,7 +239,9 @@ class Simulator:
                         arm = d.geom_xpos[self.head] - d.xipos[self.body]
                         d.xfrc_applied[self.body, :3] += f
                         d.xfrc_applied[self.body, 3:] += np.cross(arm, f)
+                self._update_friction_map()
                 mujoco.mj_step(m, d)
+                self._acc_sum += d.sensordata[ia : ia + 3]
             if frame_cb is not None:
                 fr = frame_cb(d, t)
                 if fr is not None:

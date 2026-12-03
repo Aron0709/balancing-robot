@@ -15,6 +15,7 @@
 - [Controllers](#controllers)
 - [State estimation](#state-estimation)
 - [Results](#results)
+- [Edge cases: ice, slopes and gear friction](#edge-cases-ice-slopes-and-gear-friction)
 - [What failed and how I fixed it](#what-failed-and-how-i-fixed-it)
 - [How to run](#how-to-run)
 - [Next steps](#next-steps)
@@ -45,6 +46,8 @@ flowchart LR
 | `sensors.py` | IMU/encoder corruption, complementary filter, 2-state Kalman filter |
 | `sim.py` | closed-loop harness: pushes, commands, fall detection, logging |
 | `experiments.py` | the evaluation suite that produces every number below (`results/metrics.json`) |
+| `controllers/adaptive.py` | traction- and friction-aware LQR: slip observer, μ estimate, disturbance/slope observer, motor-friction feed-forward |
+| `traction.py`, `edge_experiments.py`, `edge_render.py` | motor-friction identification bench, edge-case evaluation (`results/edge_cases.json`), before/after GIF |
 | `render.py`, `interactive.py` | GIF rendering and live MuJoCo-viewer demos (scripted or keyboard) |
 
 ## The robot
@@ -224,6 +227,141 @@ Every cell has a positive margin (5×5 cells; bisection up to 4 N·s, so 3.94 me
 
 LQR for comparison: 27.6 µs per step. Each case is 1000 solves (10 s of velocity tracking plus a push), N = 30, on an Apple M3. **Caveat:** these were measured while ~9 other heavy jobs shared the laptop, so the tails (p99/max) include OS scheduling noise. The iteration counts do not depend on load. The machine load average was ~220 during this run, which also inflates the medians. In an earlier, quieter spot-check (50 solves, torque box only), the medians were 0.066 ms for OSQP direct vs 1.69 ms for CVXPY. Either way, the hand-condensed formulation is more than an order of magnitude faster, because CVXPY pays canonicalization overhead on every call. The iteration cap (500) bounds the worst case for the lean-limited MPC.
 
+## Edge cases: ice, slopes and gear friction
+
+![Baseline LQR vs adaptive LQR. Top: drive onto an ice patch (μ = 0.1) and stop; the baseline's wheels spin and it falls, the adaptive one stops on the ice. Bottom: hold position on a 10° slope with gear friction; the baseline slides 40 cm downhill, the adaptive one holds at the red marker](media/edge_cases.gif)
+
+*Left column: the plain LQR from above. Right column: the adaptive LQR. Top: drive at 0.4 m/s onto an ice patch (light blue, μ = 0.1), stop on it, small push at 5 s. Bottom: hold position on a 10° incline with gear-motor friction (level 1, see below), 0.25 N·s downhill push at 4 s. The red post marks the target position. "WHEEL SLIP" is ground truth (tyre surface speed vs axle speed). Both rows use seed 0, and both outcomes are typical rather than picked (see the tables). Regenerate with `balbot edge-gif`.*
+
+### The problem
+
+The LQR above assumes three things a real robot can't guarantee:
+
+1. **The tyres don't slip.** Position and speed come from the encoders, `x = r (φ + θ)`. On ice a hard torque command spins the wheel, the encoders report motion the body doesn't have, and the LQR reacts to that phantom state.
+2. **The floor is level.** On an incline of angle α, gravity pulls the robot downhill with `m g sin α`. Holding still needs a constant wheel torque and a lean into the hill. A pure state-feedback LQR only produces that torque from a steady position error, so it settles downhill. The error is linear in sin α.
+3. **The motor is an ideal torque source.** Real gear motors have Coulomb and viscous friction plus a PWM deadzone. Around the upright equilibrium, where the commanded torques are small, this acts as a dead band, and the LQR limit-cycles.
+
+### What I added
+
+**Simulation** (`model.py`, `sim.py`):
+- `SceneOptions(slope_deg=…)` tilts the whole floor plane; `+x` is uphill. The ground-truth `x` is measured along the slope.
+- `ice_patches=((s0, s1, μ), …)` defines low-friction strips. The wheel geoms have contact priority, and every 2 ms physics step the simulator sets each wheel's friction to `μ(s)` at that wheel's position on the slope. The blue patch geoms are visual only.
+- `motor_coulomb`, `motor_viscous` and `motor_deadzone` add gear friction (MuJoCo `frictionloss` + extra joint damping) and an H-bridge deadzone (`duty_eff = sgn(u)·max(|u| − d₀, 0)`).
+- `imu_lpf=True` averages the accelerometer over the five physics sub-steps of each control period, modelling the IMU's anti-aliasing DLPF. It is needed on ice; see "What failed". It is off by default, so the original evaluation is reproduced exactly (the LQR's 0.8 N·s peak pitch is still 13.8°).
+
+**Adaptive LQR** (`controllers/adaptive.py`). It wraps the same nominal LQR gain and adds:
+
+| piece | what it does |
+|---|---|
+| `SlipObserver` | A Kalman filter on `[w, b]`, where `w` is the horizontal velocity of the IMU point and `b` an accelerometer offset. Prediction integrates the horizontal specific force `a_h = cos θ̂ f_x + sin θ̂ f_z`. The measurement is the encoder velocity moved to the IMU point, `r(φ̇ + θ̇) + h cos θ θ̇`. An encoder sample whose innovation exceeds `max(3.5 σ, 0.10 m/s)` is rejected. Three such samples in a row with more than 0.12 m/s mismatch confirm **slip**. While slipping, the LQR gets the IMU-propagated speed, and the accumulated encoder-vs-body offset is removed from `x`. The observer also reports the slip ratio `(v_wheel − v_body) / max(|v_wheel|, |v_body|, 0.1)`. |
+| friction estimate μ̂ | At slip onset, the largest torque of the previous 50 ms gives an upper bound on μ, since it broke traction. During real sliding (> 0.2 m/s slip), the body's along-slope acceleration gives the kinetic μ. μ̂ creeps back up by 0.6 /s after 0.5 s without slip. |
+| reference shaping | The commanded trajectory is tracked with an acceleration limit of `0.35 μ̂ g`, so the robot doesn't ask for more acceleration than the floor can provide. |
+| `DisturbanceObserver` | A least-squares fit of a constant along-slope force `f` and a constant wheel-torque offset `τ_d` to the one-step residual of the linear model, `s_{k+1} − A_d s_k − B_d u_k`. Each residual is winsorized. The fit is frozen during slip, saturation and pushes (`|θ̇| > 0.6 rad/s`), then low-passed with τ = 2 s. The slope estimate is `α̂ = asin(−f̂ / m g)`. The **feed-forward** moves the equilibrium: `τ_eq = −f̂ r − τ̂_d` and `θ_eq = −f̂ r / (M g l)`, so the robot leans into the hill and holds `x_ref`. |
+| friction compensation | In the motor driver, `duty += (ĉ·sgn + b̂ ω) / τ_stall`. `sgn` is the direction of motion, or the direction of the commanded torque when the wheel is (nearly) still, so stiction is broken. `ĉ` and `b̂` are **identified**, not copied from the plant. |
+
+`traction.py` holds the identification bench. The chassis is clamped in the air and the wheel runs at constant duties from ±0.2 to ±0.6. A line fit of steady-state speed against duty gives `b` from the slope and the breakaway torque `τ_stall d₀ + c` from the intercept. At friction level 1, the true values are b = 0.0030 N·m·s/rad and 0.8 × 0.06 + 0.04 = 0.088 N·m; the bench identified 0.0030 and 0.088.
+
+Hard traction control (torque clipped to the estimated friction cone `0.85 μ̂ N r`), an LQR gain schedule on μ̂ (Bryson weight from the friction-limited torque budget), and a motion-compensated pitch filter are also implemented. All three are **off by default** because they made things worse (ablation below).
+
+### Results
+
+Everything below comes from `balbot edge` (`python -m balbot.edge_experiments`, 9 min on the shared laptop; raw numbers in [`results/edge_cases.json`](results/edge_cases.json)). Every cell is **20 seeds**. Each seed changes the sensor-noise realisation, the initial tilt (±1.7°), and the push time, size and direction. All runs use the noisy IMU and encoders, the Kalman pitch filter and the accelerometer DLPF. "Success" means upright *and* ending within 0.5 m of the reference. Position errors are medians over the runs that stayed upright.
+
+![edge-case summary](media/edge_cases.png)
+
+**1. Ice patch.** Drive 0.4 m/s onto a patch that starts at x = 0.3 m, stop on it at ~0.8 m, take a 0.05–0.15 N·s push at 5–6 s, run 9 s.
+
+| μ of the patch | 1.0 | 0.5 | 0.3 | 0.2 | 0.15 | 0.1 | 0.07 | 0.05 |
+|---|---|---|---|---|---|---|---|---|
+| LQR success | 100 % | 100 % | 100 % | 100 % | 95 % | **0 %** | 0 % | 0 % |
+| Adaptive success | 100 % | 100 % | 100 % | 100 % | 100 % | **90 %** | **45 %** | 0 % |
+| LQR final position error [cm] | 1.4 | 1.4 | 1.4 | 1.3 | 1.3 | – | – | – |
+| Adaptive final position error [cm] | 2.0 | 1.9 | 1.9 | 2.0 | 2.1 | 3.7 | 12.7 | – |
+| LQR / Adaptive pitch std, last 3 s [°] | 0.85 / 1.02 | 0.85 / 1.01 | 0.85 / 1.01 | 0.85 / 1.00 | 0.82 / 0.97 | – / 0.93 | – / 1.61 | – |
+
+The adaptive controller moves the friction coefficient at which the robot can still stop on ice from ~0.15 down to ~0.1 (90 %) and 0.07 (45 %). At μ = 0.05 neither survives: the floor can't decelerate the robot at even 0.5 m/s². The price on good floors is a slightly larger position error (2.0 vs 1.4 cm) and pitch std (1.0° vs 0.85°). The disturbance observer's noisy offset estimate costs a little precision.
+
+**2. Slope, full grip.** Hold position for 10 s, with a 0.1–0.3 N·s push at 5–6 s.
+
+| incline | 0° | 3° | 6° | 9° | 12° | 15° |
+|---|---|---|---|---|---|---|
+| LQR final position error [cm] | 1.2 | 15.8 | 30.5 | 45.2 | 59.4 | 73.7 |
+| Adaptive final position error [cm] | 2.4 | 2.1 | 1.7 | 1.7 | 1.4 | 0.6 |
+| Adaptive slope estimate, mean abs. error [°] | 0.23 | 0.31 | 0.28 | 0.26 | 0.27 | 0.21 |
+| survival (both) | 100 % | 100 % | 100 % | 100 % | 100 % | 100 % |
+
+The LQR settles downhill by about 5 cm per degree of incline, the linear steady-state offset described above. With the slope feed-forward the error stays under 2.5 cm up to 15°, and the incline is estimated to about 0.3°.
+
+**3. Slope and ice together.** Uniform floor friction, hold position for 10 s, no push. Each cell is survival LQR / Adaptive, then the median final position error [cm] LQR / Adaptive.
+
+| | μ = 1.0 | μ = 0.3 | μ = 0.2 | μ = 0.15 |
+|---|---|---|---|---|
+| 0° | 100 / 100 %, 0.6 / 0.3 | 100 / 100 %, 0.6 / 0.3 | 100 / 100 %, 0.5 / 0.2 | 100 / 100 %, 0.5 / 0.4 |
+| 5° | 100 / 100 %, 24.7 / 0.4 | 100 / 100 %, 24.7 / 0.6 | 95 / 100 %, 25.0 / 1.8 | 20 / 60 %, 27.1 / 38.6 |
+| 10° | 100 / 100 %, 48.7 / 0.6 | 95 / 95 %, 49.0 / 2.0 | 0 / 0 % | 0 / 0 % |
+
+Physics sets the boundary. Standing on an incline needs a tyre force of `m g sin α` against a friction limit of `μ m g cos α`, so μ must exceed tan α (0.087 at 5°, 0.176 at 10°). Leaning and balancing need a margin above that. At 10° with μ ≤ 0.2 both controllers fall. At 5°/μ = 0.15 the adaptive robot stays up more often (60 vs 20 %), but the survivors slide (38.6 cm median), so this is where it stops working.
+
+**4. Gear-motor friction.** Station keeping for 12 s, metrics over the last 6 s. Friction level 1 = 0.04 N·m Coulomb (5 % of stall torque), 0.003 N·m·s/rad extra viscous friction and a 6 % PWM deadzone, per wheel. Cells are x peak-to-peak [cm] / pitch std [°]. Nothing fell.
+
+| friction level | identified breakaway [N·m] / viscous [N·m·s/rad] | LQR | LQR + friction FF | Adaptive (all) |
+|---|---|---|---|---|
+| 0 | 0.000 / 0.0000 | 1.8 / 0.11 | 1.8 / 0.11 | 1.1 / 0.11 |
+| 0.5 | 0.044 / 0.0015 | 8.9 / 0.70 | 2.0 / 0.12 | 1.1 / 0.11 |
+| 1 | 0.088 / 0.0030 | **17.4 / 1.36** | 2.1 / 0.13 | **1.1 / 0.11** |
+| 1.5 | 0.132 / 0.0045 | 26.4 / 2.08 | 2.4 / 0.15 | 1.2 / 0.12 |
+| 2 | 0.176 / 0.0060 | 36.6 / 2.90 | 2.8 / 0.19 | 1.2 / 0.13 |
+
+Without compensation the dead band turns into a limit cycle that grows linearly with friction: at level 1 the robot rocks back and forth over 17 cm. The identified feed-forward alone removes 88 % of it. The full adaptive controller also cancels the remaining offset through `τ̂_d` and gets to 1.1–1.2 cm, which is better than the friction-free plain LQR.
+
+**5. Pushes.** A single push at 1–2 s, 5 s run, on full grip and on μ = 0.3. Cells are survival (success) and median final position error [cm].
+
+| μ / impulse [N·s] | LQR | Adaptive | LQR pos. err | Adaptive pos. err |
+|---|---|---|---|---|
+| 1.0 / 0.2–1.2 | 100 % (100 %) at every impulse | 100 % (100 %) at every impulse | 4.5–16.1 | 0.5–14.3 |
+| 0.3 / 0.2 | 100 % (100 %) | 100 % (100 %) | 4.5 | 0.4 |
+| 0.3 / 0.4 | 65 % (**0 %**) | 100 % (**100 %**) | 148.1 | 0.9 |
+| 0.3 / 0.6 | 80 % (25 %) | 100 % (100 %) | 108.7 | 3.7 |
+| 0.3 / 0.8 and above | 0 % | 0 % | – | – |
+
+On μ = 0.3 a 0.4 N·s push makes the LQR's wheels slip. It either falls (35 %) or "survives" by running away: it believes it is somewhere it is not and ends a median 1.5 m from the reference. The adaptive controller rejects the slipping encoder data and returns to within 1 cm. On full grip both survive every impulse up to 1.2 N·s, so in this range the adaptive pieces cost no push tolerance.
+
+**6. Ablation** (ice scenario, success rate over 20 seeds; "+" adds an optional piece that is off by default):
+
+| variant | μ = 0.15 | μ = 0.1 | μ = 0.07 |
+|---|---|---|---|
+| **adaptive (default)** | 100 % | 90 % | **45 %** |
+| no slip observer | 55 % | 0 % | 0 % |
+| no reference shaping | 100 % | 95 % | 20 % |
+| no slope/disturbance FF | 100 % | 85 % | 30 % |
+| + traction limit (friction cone) | 100 % | 70 % | 0 % |
+| + gain schedule on μ̂ | 100 % | 90 % | 20 % |
+| + traction limit + gain schedule | 100 % | 75 % | 5 % |
+| + motion-compensated pitch | 100 % | 95 % | 0 % |
+
+The slip observer does almost all of the work. Without it the adaptive robot is no better than the baseline. Reference shaping and the disturbance observer help at the margin (μ = 0.07). The three "+" rows are the textbook traction-control ideas, and all of them hurt.
+
+### What failed and how I fixed it (edge cases)
+
+1. **Spinning wheels made the robot hop, and the IMU aliased it.** On the first ice run, the accelerometer read `a_z = 60.6 m/s²` and then ≈ 0 for six samples: the robot was airborne. MuJoCo's convex soft-contact model produces a separation velocity proportional to μ × slip speed while a contact slides, so a spinning wheel bounces about 0.4 mm. I tried other contact settings, measuring the chassis vertical-velocity std during the slip (0.0005 m/s without slip):
+
+   | setting | vertical-velocity std [m/s] |
+   |---|---|
+   | default | 0.026 |
+   | `impratio=1` | 0.026 |
+   | pyramidal cones | 0.027 |
+   | `noslip_iterations=5` | 0.026 |
+   | ellipsoid wheels | 0.024 |
+   | `solref` 0.01 | 0.0086 |
+
+   None of them removed the bounce. The real damage was aliasing: a 100 Hz sample of a 500 Hz spike train. Real IMUs low-pass before decimating, so I added the DLPF (sub-step averaging). The impulses then integrate correctly and the slip observer works.
+2. **One false slip detection crashed the adaptive robot on a perfectly grippy floor.** At first a single gate violation (a pitch-estimate glitch) counted as slip. The onset bound then set μ̂ to the floor value, which clipped the torque to 0.05 N·m, and the next push toppled it: 2/6 survival at μ = 1 in the first probe. Fix: slip needs three consecutive violations and a mismatch above 0.12 m/s, and the onset bound uses the largest torque of the last 50 ms.
+3. **A push hijacked the slope estimator.** Within 40 ms of a push on *flat* ice, the disturbance observer reported a 9.9° incline. It then commanded a 5° lean "into the hill", and the robot fell. The one-step residual fits are very noisy (measured std 22.6 N and 0.67 N·m per sample, on an 8° slope where the true force is 2.28 N), and a push or slip is a large non-Gaussian outlier. Fix: winsorize each sample, freeze during slip, saturation and fast pitch motion, and clamp the estimate to ±20°.
+4. **Traction control and gain scheduling, the textbook remedies, reduced survival.** Clipping torque to the estimated friction cone took μ = 0.07 survival from 45 % to 0 % (ablation table). In an earlier 16-seed probe (built before the bug in item 6 was fixed, with the gated pitch compensation on), turning on traction limit + gain schedule dropped survival after a 0.6 N·s push on μ = 0.3 from 81 % to 25 %. The reason: a spinning wheel still applies the full motor torque to the *chassis* as reaction torque. That is the fastest pitch authority left on ice, and the friction-cone clip throws it away. What has to be prevented is not the slip itself but acting on the corrupted odometry. Both features are kept, off by default, and reported.
+5. **Motion-compensated pitch worked open-loop and failed closed-loop.** The Kalman pitch reads a sustained deceleration as tilt (true −7.6°, estimated −4.4° while braking). Subtracting the IMU's own acceleration fixed that in an open-loop replay (−8.0°). In closed loop with the aggressive nominal gains, though, the compensated estimate drifted by up to 12° and full-grip success fell to 4/12. Restricting it to μ̂ < 0.6 made it harmless but still not useful (0 % at μ = 0.07 vs 45 % without). It stays off. This was the README's previous "next step"; it now has a measured answer.
+6. **My own ablation bug.** When I gated the pitch compensation, a scripted edit put the whole slip-observer block inside `if pitch_comp:`. The "no pitch compensation" variant was then secretly "no slip observer". I caught it because its numbers matched the plain LQR to the millimetre (0.3 cm drift in both). All numbers above come from runs after the fix.
+7. **The coast-down identification didn't work.** The plan was to separate Coulomb friction from the deadzone with a coast-down at zero duty, since the deadzone has no effect there. But the shorted motor's back-EMF stops the wheel with a 6.5 ms time constant, and MuJoCo's soft `frictionloss` acts viscously at low speed. The regression returned a *negative* Coulomb term. The bench now identifies the lumped breakaway torque, which is exactly what the feed-forward needs while the motor is driving.
+
 ## What failed and how I fixed it
 
 1. **The PID "survived" 10 N·s pushes.** The first model used ideal torque motors, and the push was applied at the chassis COM. Under a huge shove the PID, which only regulates speed, simply drove away and was scored as recovered, keeping peak pitch at 0.148 rad. 10 N·s on a 1.67 kg robot corresponds to ~6 m/s, and no real gear motor on a 5 cm wheel spins that fast. I replaced the ideal motors with a DC model (back-EMF via MuJoCo's affine actuator bias, voltage-limited duty, current limit through `forcerange`), added back-EMF compensation in the driver, and moved the push to the head. After that, every controller's limit became physically plausible (~1.2 N·s).
@@ -242,10 +380,12 @@ LQR for comparison: 27.6 µs per step. Each case is 1000 solves (10 s of velocit
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
-pytest                              # 20 tests, ~20 s
+pytest                              # 30 tests, ~20 s
 balbot linearize                    # hand derivation vs mjd_transitionFD
 balbot evaluate                     # full suite -> results/metrics.json + media/*.png (~10 min on a busy laptop)
 balbot gif                          # media/demo.gif
+balbot edge                         # ice / slope / gear-friction suite -> results/edge_cases.json (~9 min)
+balbot edge-gif                     # media/edge_cases.gif
 balbot demo --controller MPC        # live viewer, scripted commands
 mjpython -m balbot.cli demo --interactive   # keyboard: arrows drive/turn, P = push, S = stop (macOS needs mjpython)
 ```
@@ -256,9 +396,9 @@ Headless Linux: `MUJOCO_GL=egl`. This is what CI uses (`.github/workflows/tests.
 
 - **Hardware realism:** motor electrical time constant, encoder and IMU latency, and a one-sample compute delay. These would erode the LQR's phase margin and are the obvious next test.
 - **Nonlinear MPC (or MPC with a terminal set)** to obtain recursive feasibility near top speed, where the linear model breaks down.
-- **Feed-forward from accelerometer compensation:** subtract the encoder-derived axle acceleration from `a_x` instead of only gating it.
 - **Gain scheduling or adaptive LQR** that estimates payload mass online. The robustness map shows forward COM shifts as the weak direction.
-- **Ramps and bumps:** these are already in the MJCF (`SceneOptions(ramp=True, bumps=True)`) but not yet in the evaluation suite.
+- **Ramps and bumps:** uniform inclines are now evaluated (see edge cases). The ramp-to-plateau transition and bumps (`SceneOptions(ramp=True, bumps=True)`) are not yet.
+- **Ice below μ ≈ 0.07:** a better pitch estimate during sustained braking is the limiting factor. The motion-compensated filter I tried destabilized the loop (edge-case failure 5); a joint pitch-velocity filter designed together with the controller is the next attempt.
 - **Sim-to-real:** port the 100 Hz loop to a microcontroller (the OSQP-direct MPC solve has a sub-millisecond median here, even on a heavily loaded machine).
 
 ## License

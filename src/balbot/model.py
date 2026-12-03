@@ -46,6 +46,22 @@ class SceneOptions:
     friction: float = 1.0  # tyre/floor sliding friction coefficient
     floor_size: float = 20.0  # m (half-length)
     extra_cameras: bool = True
+    # --- edge cases (see traction.py) ---------------------------------------
+    slope_deg: float = 0.0  # the whole floor is an incline; +x is uphill
+    # low-friction patches along the slope coordinate: ((s_start, s_end, mu), ...)
+    ice_patches: tuple[tuple[float, float, float], ...] = ()
+    motor_coulomb: float = 0.0  # N m per wheel, gearbox dry friction (MuJoCo frictionloss)
+    motor_viscous: float = 0.0  # N m s/rad per wheel, extra viscous friction on top of MOTOR_DAMPING
+    motor_deadzone: float = 0.0  # PWM duty fraction below which the motor produces no torque
+    fixed_base: bool = False  # chassis welded in the air (motor identification bench)
+    markers: tuple[float, ...] = ()  # visual-only target posts at these slope coordinates [m]
+
+    def friction_at(self, s: float) -> float:
+        """Tyre/floor friction coefficient at slope coordinate ``s`` [m]."""
+        for a, b, mu in self.ice_patches:
+            if a <= s <= b:
+                return mu
+        return self.friction
 
 
 def build_mjcf(opts: SceneOptions | None = None) -> str:
@@ -77,6 +93,22 @@ def build_mjcf(opts: SceneOptions | None = None) -> str:
                 f'<geom name="bump{i}" type="capsule" size="0.012" '
                 f'fromto="{xb} -0.6 0 {xb} 0.6 0" rgba="0.8 0.6 0.2 1"/>'
             )
+    slope = o.slope_deg
+    sa, ca = np.sin(np.deg2rad(slope)), np.cos(np.deg2rad(slope))
+    for i, (a, b, _mu) in enumerate(o.ice_patches):
+        # purely visual (contype=0): the friction itself is applied to the wheel geoms at runtime
+        mid, half = 0.5 * (a + b), 0.5 * (b - a)
+        terrain += (
+            f'<geom name="ice{i}" type="box" size="{half:.4f} 0.6 0.0005" contype="0" conaffinity="0" '
+            f'pos="{mid * ca - 0.0006 * sa:.4f} 0 {mid * sa + 0.0006 * ca:.4f}" euler="0 {-slope:.4f} 0" '
+            f'rgba="0.62 0.85 1.0 1" material="ice"/>'
+        )
+    for i, sm in enumerate(o.markers):
+        terrain += (
+            f'<geom name="marker{i}" type="cylinder" size="0.006 0.15" contype="0" conaffinity="0" '
+            f'pos="{sm * ca - 0.15 * sa:.4f} -0.18 {sm * sa + 0.15 * ca:.4f}" euler="0 {-slope:.4f} 0" '
+            f'rgba="0.9 0.15 0.15 1"/>'
+        )
     cams = ""
     if o.extra_cameras:
         cams = (
@@ -84,6 +116,10 @@ def build_mjcf(opts: SceneOptions | None = None) -> str:
             '<camera name="iso" mode="trackcom" pos="0.75 -1.0 0.5" xyaxes="0.8 0.6 0 -0.24 0.32 0.92"/>'
         )
     tl = o.torque_limit
+    if o.fixed_base:
+        base_pos, root_joint = "0 0 0.5", ""
+    else:
+        base_pos, root_joint = f"{-r * sa:.5f} 0 {r * ca:.5f}", '<freejoint name="root"/>'
     return f"""
 <mujoco model="balbot">
   <compiler angle="degree" autolimits="true"/>
@@ -97,23 +133,26 @@ def build_mjcf(opts: SceneOptions | None = None) -> str:
     <texture name="grid" type="2d" builtin="checker" rgb1="0.85 0.87 0.9" rgb2="0.62 0.65 0.7"
              width="512" height="512" mark="edge" markrgb="0.6 0.6 0.65"/>
     <material name="grid" texture="grid" texrepeat="1 1" texuniform="true" reflectance="0.05"/>
+    <material name="ice" reflectance="0.35" specular="0.9" shininess="0.9"/>
     <texture name="sky" type="skybox" builtin="gradient" rgb1="0.95 0.97 1" rgb2="0.7 0.78 0.88"
              width="256" height="256"/>
   </asset>
   <default>
     <geom friction="{o.friction} 0.005 0.0001" solref="0.004 1" solimp="0.95 0.99 0.001"/>
     <default class="wheel">
-      <joint damping="{MOTOR_DAMPING}" armature="{MOTOR_ARMATURE}"/>
-      <geom type="cylinder" size="{r} {WHEEL_WIDTH / 2}" euler="90 0 0" mass="{WHEEL_MASS}"
+      <joint damping="{MOTOR_DAMPING + o.motor_viscous}" armature="{MOTOR_ARMATURE}"
+             frictionloss="{o.motor_coulomb}"/>
+      <geom type="cylinder" size="{r} {WHEEL_WIDTH / 2}" euler="90 0 0" mass="{WHEEL_MASS}" priority="1"
             rgba="0.12 0.12 0.14 1"/>
     </default>
   </default>
   <worldbody>
     <light pos="0 -1 3" dir="0 0.3 -1" directional="true" castshadow="true"/>
-    <geom name="floor" type="plane" size="{o.floor_size} {o.floor_size} 0.1" material="grid"/>
+    <geom name="floor" type="plane" size="{o.floor_size} {o.floor_size} 0.1" material="grid"
+          euler="0 {-slope:.4f} 0"/>
     {terrain}
-    <body name="chassis" pos="0 0 {r}">
-      <freejoint name="root"/>
+    <body name="chassis" pos="{base_pos}">
+      {root_joint}
       {cams}
       <!-- frame: two side plates + decks; masses chosen to give a realistic COM -->
       <geom name="plate_l" type="box" size="0.03 0.004 0.14" pos="0 0.07 0.13" mass="0.12"

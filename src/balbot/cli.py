@@ -35,6 +35,20 @@ def _cmd_gif(a: argparse.Namespace) -> None:
         print(f"{c}: fell={r.fell}, peak pitch {np.rad2deg(r.max_abs_pitch):.1f} deg")
 
 
+def _cmd_edge(a: argparse.Namespace) -> None:
+    from balbot.edge_experiments import run_all
+
+    res = run_all(Path(a.out), Path(a.media), seeds=a.seeds)
+    for mu, row in res["ice"].items():
+        print(f"ice mu={mu}: " + ", ".join(f"{k} {100 * v['success']:.0f}%" for k, v in row.items()))
+
+
+def _cmd_edge_gif(a: argparse.Namespace) -> None:
+    from balbot.edge_render import make_edge_gif
+
+    print(make_edge_gif(Path(a.out)))
+
+
 def _cmd_demo(a: argparse.Namespace) -> None:
     from balbot.interactive import run_interactive, run_scripted
 
@@ -59,6 +73,14 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--fps", type=int, default=15)
     g.add_argument("--bumps", action="store_true")
     g.set_defaults(fn=_cmd_gif)
+    e = sub.add_parser("edge", help="ice / slope / motor-friction evaluation (baseline vs adaptive LQR)")
+    e.add_argument("--out", default="results")
+    e.add_argument("--media", default="media")
+    e.add_argument("--seeds", type=int, default=20)
+    e.set_defaults(fn=_cmd_edge)
+    eg = sub.add_parser("edge-gif", help="render the before/after edge-case GIF")
+    eg.add_argument("--out", default="media/edge_cases.gif")
+    eg.set_defaults(fn=_cmd_edge_gif)
     d = sub.add_parser("demo", help="live viewer: scripted commands, or keyboard with --interactive")
     d.add_argument("--controller", default="LQR", choices=["PID", "LQR", "MPC"])
     d.add_argument("--interactive", action="store_true", help="arrow keys drive, P = push (mjpython on macOS)")
